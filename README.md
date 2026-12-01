@@ -27,6 +27,18 @@ Website: https://maxvel-coder.github.io/ats-co-driver/ · Download: [latest rele
 
 Uninstalling removes the game plugin and, if you like, the map and settings.
 
+## macOS
+
+**Requirements:** macOS 12 or newer, Apple Silicon (M1/M2/M3/M4...), and American Truck Simulator on Steam (the native macOS build).
+
+1. Download `ATS-Co-Driver-<version>-macOS.zip` from the [latest release](https://github.com/maxvel-coder/ats-co-driver/releases/latest), unzip it and drag **ATS Co-Driver.app** to `/Applications`.
+2. Open the app. It is free software not notarized by Apple, so the first time use right-click → **Open** (or run `xattr -dr com.apple.quarantine "/Applications/ATS Co-Driver.app"`).
+3. The first start builds the map from your own game files (a few minutes, once) and downloads the voice; progress is shown in the browser. Keep the app running while you play.
+4. Start the game; the first time it asks about "advanced SDK features": choose **OK**.
+5. On your phone or tablet (same Wi-Fi), scan the QR code or type the address shown, then "Add to Home screen". Allow incoming network connections if macOS asks.
+
+Voice is the bundled offline Piper voice ("Amy"), with the macOS system voice as fallback. Uninstall with **Uninstall ATS Co-Driver.command** (removes the game plugin and asks about the map, voice and settings).
+
 ## How it works
 
 - `src/plugin/codriver.cpp`: a small SCS telemetry + input plugin (port 25555, this PC only).
@@ -36,14 +48,17 @@ Uninstalling removes the game plugin and, if you like, the map and settings.
 
 ## Build from source
 
-Needs Node.js 24, a `npm install`ed checkout of truckermudgeon/maps (for the dependencies), zig (plugin) and Inno Setup (installer).
+Needs Node.js 24, a `npm install`ed checkout of truckermudgeon/maps (for the dependencies), zig (plugin) and Inno Setup (installer). macOS needs Node.js 24, Xcode command line tools and a Node.js 24 distribution to bundle (see `docs/macos-port/README-macOS.md`).
 
 ```
-node build/build.mjs --deps <maps checkout>     # → dist/ATS Co-Driver
+node build/build.mjs --deps <maps checkout>     # → dist/ATS Co-Driver (Windows)
 ISCC build/installer.iss                         # → dist/ATS-Co-Driver-Setup-x.y.z.exe
+node build/build-macos.mjs                       # → dist/ATS Co-Driver.app (macOS)
 node build/site-scenes.mjs build                 # website scene data (needs a running Co-Driver)
 node build/stats.mjs <user>/ats-co-driver        # download counts
 ```
+
+The macOS build's Piper voice engine is built once with `bash build/macos/build-piper.sh` (cached in `build/tools/`); see `docs/macos-port/README-macOS.md` for details.
 
 ## License and credits
 

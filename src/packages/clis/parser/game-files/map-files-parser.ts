@@ -519,6 +519,13 @@ function postProcess(
         break;
       case ItemType.Prefab:
         checkReference(item.token, defData.prefabs, 'prefab token', item);
+        if (!defData.prefabs.has(item.token)) {
+          // The base map now ships sectors for map DLCs that are not installed/owned
+          // (their prefab defs live in the DLC, so they are missing here). The game
+          // ignores such items; drop them so the graph/map generators stay consistent.
+          logger.warn('skipping prefab without def', item.token);
+          break;
+        }
         checkReference(item.nodeUids, nodesByUid, 'nodeUids', item);
         referencedPrefabTokens.add(item.token);
         item.nodeUids.forEach(uid => {

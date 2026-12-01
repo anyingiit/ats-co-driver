@@ -1,0 +1,92 @@
+--- a/src/cpp/piper.hpp	2026-12-02 01:26:35
++++ b/src/cpp/piper.hpp	2026-12-02 01:26:35
+@@ -40,6 +40,8 @@
+   PhonemeType phonemeType = eSpeakPhonemes;
+   std::optional<std::map<Phoneme, std::vector<Phoneme>>> phonemeMap;
+   std::map<Phoneme, std::vector<PhonemeId>> phonemeIdMap;
++  // Multi-codepoint phonemes (e.g. diphthongs "aɪ", "aʊ" in recent voices)
++  std::map<std::u32string, std::vector<PhonemeId>> phonemeIdMapMulti;
+ 
+   PhonemeId idPad = 0; // padding (optionally interspersed)
+   PhonemeId idBos = 1; // beginning of sentence
+--- a/src/cpp/piper.cpp	2026-12-02 01:26:35
++++ b/src/cpp/piper.cpp	2026-12-02 01:26:35
+@@ -79,16 +79,25 @@
+     for (auto &fromPhonemeItem : phonemeIdMapValue.items()) {
+       std::string fromPhoneme = fromPhonemeItem.key();
+       if (!isSingleCodepoint(fromPhoneme)) {
+-        std::stringstream idsStr;
++        // Recent voices use multi-codepoint phonemes (diphthongs like "aɪ",
++        // "aʊ", tie-bar affricates). Keep them in their own map and match them
++        // longest-first in phonemes_to_ids().
++        std::u32string multiPhoneme;
++        utf8::iterator fromIter(fromPhoneme.begin(), fromPhoneme.begin(),
++                                fromPhoneme.end());
++        utf8::iterator fromEnd(fromPhoneme.end(), fromPhoneme.begin(),
++                               fromPhoneme.end());
++        for (auto iter = fromIter; iter != fromEnd; ++iter) {
++          multiPhoneme.push_back(*iter);
++        }
++
++        std::vector<PhonemeId> multiIds;
+         for (auto &toIdValue : fromPhonemeItem.value()) {
+-          PhonemeId toId = toIdValue.get<PhonemeId>();
+-          idsStr << toId << ",";
++          multiIds.push_back(toIdValue.get<PhonemeId>());
+         }
+ 
+-        spdlog::error("\"{}\" is not a single codepoint (ids={})", fromPhoneme,
+-                      idsStr.str());
+-        throw std::runtime_error(
+-            "Phonemes must be one codepoint (phoneme id map)");
++        phonemizeConfig.phonemeIdMapMulti[multiPhoneme] = multiIds;
++        continue;
+       }
+ 
+       auto fromCodepoint = getCodepoint(fromPhoneme);
+@@ -110,17 +119,18 @@
+     for (auto &fromPhonemeItem : phonemeMapValue.items()) {
+       std::string fromPhoneme = fromPhonemeItem.key();
+       if (!isSingleCodepoint(fromPhoneme)) {
+-        spdlog::error("\"{}\" is not a single codepoint", fromPhoneme);
+-        throw std::runtime_error(
+-            "Phonemes must be one codepoint (phoneme map)");
++        spdlog::warn("Ignoring multi-codepoint phoneme_map entry \"{}\"",
++                     fromPhoneme);
++        continue;
+       }
+ 
+       auto fromCodepoint = getCodepoint(fromPhoneme);
+       for (auto &toPhonemeValue : fromPhonemeItem.value()) {
+         std::string toPhoneme = toPhonemeValue.get<std::string>();
+         if (!isSingleCodepoint(toPhoneme)) {
+-          throw std::runtime_error(
+-              "Phonemes must be one codepoint (phoneme map)");
++          spdlog::warn("Ignoring multi-codepoint phoneme_map target \"{}\"",
++                       toPhoneme);
++          continue;
+         }
+ 
+         auto toCodepoint = getCodepoint(toPhoneme);
+@@ -178,9 +188,10 @@
+       for (auto &phonemeItem : phonemeSilenceValue.items()) {
+         std::string phonemeStr = phonemeItem.key();
+         if (!isSingleCodepoint(phonemeStr)) {
+-          spdlog::error("\"{}\" is not a single codepoint", phonemeStr);
+-          throw std::runtime_error(
+-              "Phonemes must be one codepoint (phoneme silence)");
++          // Not needed for the voices Co-Driver ships; ignore instead of failing
++          spdlog::warn("Ignoring multi-codepoint phoneme_silence entry \"{}\"",
++                       phonemeStr);
++          continue;
+         }
+ 
+         auto phoneme = getCodepoint(phonemeStr);
+@@ -497,6 +508,7 @@
+     PhonemeIdConfig idConfig;
+     idConfig.phonemeIdMap =
+         std::make_shared<PhonemeIdMap>(voice.phonemizeConfig.phonemeIdMap);
++    idConfig.phonemeIdMapMulti = voice.phonemizeConfig.phonemeIdMapMulti;
+ 
+     if (voice.synthesisConfig.phonemeSilenceSeconds) {
+       // Split into phrases

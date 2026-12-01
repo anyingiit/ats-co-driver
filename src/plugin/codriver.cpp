@@ -2,22 +2,45 @@
 //
 // Telemetry  : selected channels + every configuration (truck, job, car_job, ...) + gameplay events.
 // Server     : ws://127.0.0.1:25555/ws  JSON state pushed ~60x/s; client sends {"press":"<mix>","hold":ms}
-//              (this PC only — the Co-Driver server relays it to phones and tablets)
+//              (this PC only - the Co-Driver server relays it to phones and tablets)
 // Input      : semantical device, so dashboard buttons drive game mixes (engine, light, ...) without binding.
-// Log        : %LOCALAPPDATA%\ATS Co-Driver\logs\plugin.log (configs, gameplay events, 1 Hz snapshot)
+// Log        : Windows: %LOCALAPPDATA%\ATS Co-Driver\logs\plugin.log
+//              macOS  : $CODRIVER_HOME/logs/plugin.log, default
+//                       ~/Library/Application Support/ATS Co-Driver/logs/plugin.log
 //
 // Copyright (C) ATS Co-Driver contributors. GNU GPL v3 or later (see LICENSE).
-// Uses the SCS Software Telemetry/Input SDK (headers not included; get them from SCS).
+// Uses the SCS Software Telemetry/Input SDK (headers vendored in sdk/include, see sdk/sdk_license.txt).
+//
+// Portability: this file is cross-platform. The Windows implementation (winsock2 + Win32
+// threads/mutex/time) is kept behind #ifdef _WIN32; the macOS/POSIX implementation uses BSD
+// sockets, pthreads, clock_gettime and the attribute-based plugin entry points/destructor.
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <shlobj.h>
+#else
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/select.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <time.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdint.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <stdint.h>
 
 #include "scssdk_telemetry.h"
 #include "scssdk_input.h"
@@ -31,24 +54,208 @@
 #include "common/scssdk_telemetry_common_gameplay_events.h"
 #include "common/scssdk_telemetry_job_common_channels.h"
 
+#ifdef _WIN32
 #define EXPORT extern "C" __declspec(dllexport)
+#else
+#define EXPORT extern "C" __attribute__((visibility("default")))
+#endif
 static const int PORT = 25555;
+
+// ---------------------------------------------------------------- platform layer
+
+#ifdef _WIN32
+
+typedef SOCKET socket_t;
+static const socket_t INVALID_SOCK = INVALID_SOCKET;
+typedef CRITICAL_SECTION co_lock_t;
+static void lock_init(co_lock_t *l) { InitializeCriticalSection(l); }
+static void lock_enter(co_lock_t *l) { EnterCriticalSection(l); }
+static void lock_leave(co_lock_t *l) { LeaveCriticalSection(l); }
+static unsigned long long now_ms() { return GetTickCount64(); }
+static void sleep_ms(unsigned ms) { Sleep(ms); }
+static void net_init(void) { WSADATA w; WSAStartup(MAKEWORD(2, 2), &w); }
+static void net_cleanup(void) { WSACleanup(); }
+static int net_error(void) { return WSAGetLastError(); }
+static int close_socket(socket_t s) { return closesocket(s); }
+static bool socket_nosigpipe(socket_t) { return true; }
+static void socket_set_timeouts(socket_t) { }
+
+typedef volatile LONG co_atomic32_t;
+typedef volatile LONG64 co_atomic64_t;
+static long atomic_load32(co_atomic32_t *p) { return InterlockedCompareExchange(p, 0, 0); }
+static long atomic_exchange32(co_atomic32_t *p, long v) { return InterlockedExchange(p, v); }
+static long atomic_add32(co_atomic32_t *p, long v) { return InterlockedExchangeAdd(p, v); }
+static bool atomic_cas32(co_atomic32_t *p, long expected, long desired) { return InterlockedCompareExchange(p, desired, expected) == expected; }
+static long long atomic_load64(co_atomic64_t *p) { return (long long)InterlockedCompareExchange64(p, 0, 0); }
+static long long atomic_exchange64(co_atomic64_t *p, long long v) { return (long long)InterlockedExchange64(p, v); }
+
+static const size_t ROOT_CAP = MAX_PATH;
+
+#else // ---------------------------------------------------------------- POSIX / macOS
+
+typedef int socket_t;
+static const socket_t INVALID_SOCK = -1;
+typedef pthread_mutex_t co_lock_t;
+static void lock_init(co_lock_t *l) { pthread_mutex_init(l, NULL); }
+static void lock_enter(co_lock_t *l) { pthread_mutex_lock(l); }
+static void lock_leave(co_lock_t *l) { pthread_mutex_unlock(l); }
+
+static uint64_t now_ms()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+static void sleep_ms(unsigned ms)
+{
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ms / 1000u);
+    ts.tv_nsec = (long)(ms % 1000u) * 1000000L;
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) { }
+}
+static void net_init(void) { }
+static int net_error(void) { return errno; }
+static int close_socket(socket_t s) { return close(s); }
+
+// Never let a closed peer turn into SIGPIPE: all our sends go to accepted sockets and
+// every accepted socket gets SO_NOSIGPIPE (macOS/BSD). Falls back to MSG_NOSIGNAL-less
+// send on systems without the option (we never build for those here).
+static bool socket_nosigpipe(socket_t s)
+{
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    return setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one) == 0;
+#else
+    (void)s;
+    return true;
+#endif
+}
+
+// Bound blocking I/O so a stuck/half-open browser can never wedge a worker thread or
+// leave it alive across an init/shutdown cycle.
+static void socket_set_timeouts(socket_t s)
+{
+    struct timeval tv;
+    tv.tv_sec = 5; tv.tv_usec = 0;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+}
+
+typedef int co_atomic32_t;
+typedef int64_t co_atomic64_t;
+static long atomic_load32(co_atomic32_t *p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }
+static long atomic_exchange32(co_atomic32_t *p, long v) { return __atomic_exchange_n(p, (int)v, __ATOMIC_SEQ_CST); }
+static long atomic_add32(co_atomic32_t *p, long v) { return __atomic_add_fetch(p, (int)v, __ATOMIC_SEQ_CST); }
+static bool atomic_cas32(co_atomic32_t *p, long expected, long desired) { return __atomic_compare_exchange_n(p, (int *)&expected, (int)desired, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); }
+static long long atomic_load64(co_atomic64_t *p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }
+static long long atomic_exchange64(co_atomic64_t *p, long long v) { return __atomic_exchange_n(p, (int64_t)v, __ATOMIC_SEQ_CST); }
+
+static const size_t ROOT_CAP = 2048;
+
+#endif
+
+// Threads (CreateThread/CloseHandle on Windows, detached pthreads on POSIX). A live thread
+// counter lets shutdown/unload wait for worker threads to drain so repeated SDK
+// init/shutdown cycles never leak threads (or touch unmapped code after dlclose).
+static co_atomic32_t g_thread_count = 0;
+typedef void (*thread_fn_t)(void *);
+struct ThreadCtx { thread_fn_t fn; void *arg; };
+
+static void thread_entry(void *p)
+{
+    ThreadCtx *c = (ThreadCtx *)p;
+    c->fn(c->arg);
+    delete c;
+    atomic_add32(&g_thread_count, -1);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI win_thread_entry(LPVOID p) { thread_entry(p); return 0; }
+#else
+static void *posix_thread_entry(void *p) { thread_entry(p); return NULL; }
+#endif
+
+static bool spawn_thread(thread_fn_t fn, void *arg)
+{
+    ThreadCtx *c = new ThreadCtx;
+    c->fn = fn; c->arg = arg;
+    atomic_add32(&g_thread_count, 1);
+#ifdef _WIN32
+    HANDLE t = CreateThread(NULL, 0, win_thread_entry, c, 0, NULL);
+    if (!t) { atomic_add32(&g_thread_count, -1); delete c; return false; }
+    CloseHandle(t);
+    return true;
+#else
+    pthread_t t;
+    if (pthread_create(&t, NULL, posix_thread_entry, c) != 0) { atomic_add32(&g_thread_count, -1); delete c; return false; }
+    pthread_detach(t);
+    return true;
+#endif
+}
+
+static void wait_threads(unsigned timeout_ms)
+{
+    unsigned long long deadline = now_ms() + timeout_ms;
+    while (now_ms() < deadline) {
+        if (atomic_load32(&g_thread_count) <= 0) return;
+        sleep_ms(5);
+    }
+}
 
 // ---------------------------------------------------------------- utilities
 
-static CRITICAL_SECTION g_lock;
+static co_lock_t g_lock;
 static FILE *g_log = NULL;
-static char g_root[MAX_PATH];   // Documents\ATS_Dashboard
+static char g_root[ROOT_CAP];          // ATS Co-Driver user data dir (contains web/, logs/)
 static scs_log_t g_game_log = NULL;
 
 static void log_line(const char *fmt, ...)
 {
     if (!g_log) return;
+#ifdef _WIN32
     SYSTEMTIME t; GetLocalTime(&t);
     fprintf(g_log, "%02d:%02d:%02d.%03d ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+#else
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+    struct tm tmv; localtime_r(&ts.tv_sec, &tmv);
+    fprintf(g_log, "%02d:%02d:%02d.%03ld ", tmv.tm_hour, tmv.tm_min, tmv.tm_sec, ts.tv_nsec / 1000000L);
+#endif
     va_list a; va_start(a, fmt); vfprintf(g_log, fmt, a); va_end(a);
     fputc('\n', g_log); fflush(g_log);
 }
+
+static char *dup_str(const char *s)
+{
+#ifdef _WIN32
+    return _strdup(s);
+#else
+    return strdup(s);
+#endif
+}
+
+static int ci_cmp(const char *a, const char *b)
+{
+#ifdef _WIN32
+    return _stricmp(a, b);
+#else
+    return strcasecmp(a, b);
+#endif
+}
+
+#ifndef _WIN32
+// mkdir -p for the user data directory (CreateDirectoryA on Windows only handles one level
+// because %LOCALAPPDATA% always exists, but CODRIVER_HOME may be an arbitrary nested path).
+static bool mkdir_one(const char *p) { return mkdir(p, 0755) == 0 || errno == EEXIST; }
+static bool mkdir_p(const char *path)
+{
+    char tmp[ROOT_CAP];
+    snprintf(tmp, sizeof tmp, "%s", path);
+    for (char *q = tmp + 1; *q; ++q) {
+        if (*q == '/') { *q = 0; mkdir_one(tmp); *q = '/'; }
+    }
+    return mkdir_one(tmp);
+}
+#endif
 
 // Growable string buffer.
 struct Buf {
@@ -64,7 +271,7 @@ struct Buf {
 
 // ---------------------------------------------------------------- telemetry state
 
-struct Chan { const char *name; scs_value_type_t type; scs_value_t v; bool has; };
+struct Chan { const char *name; scs_value_type_t type; scs_value_t v = {}; bool has = false; };
 static Chan g_ch[] = {
     {SCS_TELEMETRY_CHANNEL_game_time, SCS_VALUE_TYPE_u32},
     {SCS_TELEMETRY_CHANNEL_local_scale, SCS_VALUE_TYPE_float},
@@ -155,47 +362,49 @@ static void attrs_json(Buf &b, const scs_named_value_t *a)
     b.add("}");
 }
 
-SCSAPI_VOID on_channel(const scs_string_t name, const scs_u32_t index, const scs_value_t *const value, const scs_context_t ctx)
+static void on_channel(const scs_string_t name, const scs_u32_t index, const scs_value_t *const value, const scs_context_t ctx)
 {
+    (void)name; (void)index;
     Chan *c = (Chan *)ctx;
-    EnterCriticalSection(&g_lock);
+    lock_enter(&g_lock);
     if (value) { c->v = *value; c->has = true; } else c->has = false;
-    LeaveCriticalSection(&g_lock);
+    lock_leave(&g_lock);
 }
 
-SCSAPI_VOID on_event(const scs_event_t ev, const void *const info, const scs_context_t ctx)
+static void on_event(const scs_event_t ev, const void *const info, const scs_context_t ctx)
 {
+    (void)ctx;
     if (ev == SCS_TELEMETRY_EVENT_paused || ev == SCS_TELEMETRY_EVENT_started) {
-        EnterCriticalSection(&g_lock); g_paused = (ev == SCS_TELEMETRY_EVENT_paused); LeaveCriticalSection(&g_lock);
+        lock_enter(&g_lock); g_paused = (ev == SCS_TELEMETRY_EVENT_paused); lock_leave(&g_lock);
         log_line(ev == SCS_TELEMETRY_EVENT_paused ? "paused" : "started");
         return;
     }
     if (ev == SCS_TELEMETRY_EVENT_configuration) {
         const scs_telemetry_configuration_t *c = (const scs_telemetry_configuration_t *)info;
         Buf b; attrs_json(b, c->attributes);
-        EnterCriticalSection(&g_lock);
+        lock_enter(&g_lock);
         int k = 0; while (k < g_cfg_count && strcmp(g_cfg[k].id, c->id) != 0) ++k;
-        if (k == g_cfg_count && g_cfg_count < 24) { strncpy(g_cfg[k].id, c->id, 63); g_cfg[k].json = NULL; ++g_cfg_count; }
-        if (k < 24) { free(g_cfg[k].json); g_cfg[k].json = _strdup(b.p ? b.p : "{}"); }
-        LeaveCriticalSection(&g_lock);
+        if (k == g_cfg_count && g_cfg_count < 24) { strncpy(g_cfg[k].id, c->id, 63); g_cfg[k].id[63] = 0; g_cfg[k].json = NULL; ++g_cfg_count; }
+        if (k < 24) { free(g_cfg[k].json); g_cfg[k].json = dup_str(b.p ? b.p : "{}"); }
+        lock_leave(&g_lock);
         log_line("config %s %s", c->id, b.p ? b.p : "{}");
         return;
     }
     if (ev == SCS_TELEMETRY_EVENT_gameplay) {
         const scs_telemetry_gameplay_event_t *g = (const scs_telemetry_gameplay_event_t *)info;
-        Buf b; b.add("{\"id\":"); b.addjs(g->id); b.add(",\"time\":"); b.addf("%llu", (unsigned long long)GetTickCount64()); b.add(",\"attr\":"); attrs_json(b, g->attributes); b.add("}");
-        EnterCriticalSection(&g_lock);
+        Buf b; b.add("{\"id\":"); b.addjs(g->id); b.add(",\"time\":"); b.addf("%llu", (unsigned long long)now_ms()); b.add(",\"attr\":"); attrs_json(b, g->attributes); b.add("}");
+        lock_enter(&g_lock);
         if (g_event_count >= 20) { g_events.clear(); g_event_count = 0; }   // simple cap
         if (g_event_count) g_events.add(",");
         g_events.add(b.p); ++g_event_count;
-        LeaveCriticalSection(&g_lock);
+        lock_leave(&g_lock);
         log_line("gameplay %s", b.p);
     }
 }
 
 static void state_json(Buf &b)
 {
-    EnterCriticalSection(&g_lock);
+    lock_enter(&g_lock);
     b.add("{\"game\":"); b.addjs(g_game); b.addf(",\"paused\":%s,\"ch\":{", g_paused ? "true" : "false");
     bool first = true;
     for (int i = 0; i < CH_COUNT; ++i) {
@@ -207,7 +416,7 @@ static void state_json(Buf &b)
     b.add("},\"cfg\":{");
     for (int i = 0; i < g_cfg_count; ++i) { if (i) b.add(","); b.addjs(g_cfg[i].id); b.add(":"); b.add(g_cfg[i].json ? g_cfg[i].json : "{}"); }
     b.add("},\"events\":["); if (g_events.p) b.add(g_events.p); b.add("]}");
-    LeaveCriticalSection(&g_lock);
+    lock_leave(&g_lock);
 }
 
 // ---------------------------------------------------------------- input (semantical device)
@@ -223,9 +432,9 @@ static const char *g_mixes[] = {
     "radioup", "radiodown",   // radio volume
 };
 static const int MIX_COUNT = sizeof(g_mixes) / sizeof(g_mixes[0]);
-// Each input is held down until this tick (GetTickCount64 ms); 0 = released.
+// Each input is held down until this tick (monotonic ms; GetTickCount64 on Windows); 0 = released.
 // Short taps toggle things (engine, lights); long holds drive "while held" actions (windows).
-static volatile LONG64 g_hold_until[MIX_COUNT];
+static co_atomic64_t g_hold_until[MIX_COUNT];
 static int g_next_input = 0;
 static bool g_last_state[MIX_COUNT];
 static const unsigned DEFAULT_HOLD_MS = 120;
@@ -237,21 +446,22 @@ static void queue_press(const char *mix, unsigned hold_ms)
     if (hold_ms > MAX_HOLD_MS) hold_ms = MAX_HOLD_MS;
     for (int i = 0; i < MIX_COUNT; ++i)
         if (strcmp(g_mixes[i], mix) == 0) {
-            InterlockedExchange64(&g_hold_until[i], (LONG64)(GetTickCount64() + hold_ms));
+            atomic_exchange64(&g_hold_until[i], (long long)(now_ms() + hold_ms));
             log_line("press %s (%u ms)", mix, hold_ms);
             return;
         }
     log_line("press unknown mix '%s'", mix);
 }
 
-SCSAPI_RESULT on_input(scs_input_event_t *const ev, const scs_u32_t flags, const scs_context_t ctx)
+static scs_result_t on_input(scs_input_event_t *const ev, const scs_u32_t flags, const scs_context_t ctx)
 {
+    (void)ctx;
     if (flags & SCS_INPUT_EVENT_CALLBACK_FLAG_first_in_frame) g_next_input = 0;
-    const unsigned long long now = GetTickCount64();
+    const unsigned long long now = now_ms();
     // Report only inputs whose state changed (press, then release when the hold time ends).
     while (g_next_input < MIX_COUNT) {
         int i = g_next_input++;
-        bool down = (unsigned long long)g_hold_until[i] > now;
+        bool down = (unsigned long long)atomic_load64(&g_hold_until[i]) > now;
         if (down != g_last_state[i] || (flags & SCS_INPUT_EVENT_CALLBACK_FLAG_first_after_activation)) {
             g_last_state[i] = down;
             ev->input_index = i;
@@ -307,16 +517,77 @@ static void base64(const unsigned char *in, int len, char *out)
 
 // ---------------------------------------------------------------- HTTP / WebSocket server
 
-static SOCKET g_listen = INVALID_SOCKET;
-static volatile LONG g_running = 0;
+static socket_t g_listen = INVALID_SOCK;
+static co_atomic32_t g_running = 0;
 
-static bool send_all(SOCKET s, const char *p, int n)
+// POSIX only: registry of live client sockets so shutdown can unblock every worker
+// (shutdown() wakes blocked recv/send) instead of leaking threads between init cycles.
+#ifndef _WIN32
+static pthread_mutex_t g_clients_lock = PTHREAD_MUTEX_INITIALIZER;
+static socket_t g_clients[64];
+static int g_client_count = 0;
+static void client_register(socket_t s)
 {
-    while (n > 0) { int k = send(s, p, n, 0); if (k <= 0) return false; p += k; n -= k; }
+    pthread_mutex_lock(&g_clients_lock);
+    if (g_client_count < 64) g_clients[g_client_count++] = s;
+    pthread_mutex_unlock(&g_clients_lock);
+}
+static void client_unregister(socket_t s)
+{
+    pthread_mutex_lock(&g_clients_lock);
+    for (int i = 0; i < g_client_count; ++i)
+        if (g_clients[i] == s) { g_clients[i] = g_clients[--g_client_count]; break; }
+    pthread_mutex_unlock(&g_clients_lock);
+}
+static void clients_shutdown_all()
+{
+    pthread_mutex_lock(&g_clients_lock);
+    for (int i = 0; i < g_client_count; ++i) shutdown(g_clients[i], SHUT_RDWR);
+    pthread_mutex_unlock(&g_clients_lock);
+}
+#endif
+
+static bool send_all(socket_t s, const char *p, int n)
+{
+    while (n > 0) {
+#ifdef _WIN32
+        int k = send(s, p, n, 0);
+#else
+        int k = (int)send(s, p, (size_t)n, 0);
+        if (k < 0 && errno == EINTR) continue;
+#endif
+        if (k <= 0) return false;
+        p += k; n -= k;
+    }
     return true;
 }
 
-static bool ws_send_text(SOCKET s, const char *p, size_t n)
+// Single recv retrying EINTR (POSIX); sockets may be interrupted by signals.
+static int recv_some(socket_t s, char *p, int n)
+{
+    for (;;) {
+#ifdef _WIN32
+        return recv(s, p, n, 0);
+#else
+        int k = (int)recv(s, p, (size_t)n, 0);
+        if (k < 0 && errno == EINTR) continue;
+        return k;
+#endif
+    }
+}
+
+// Reads up to n bytes; false on EOF/error.
+static bool recv_all(socket_t s, char *p, int n)
+{
+    while (n > 0) {
+        int k = recv_some(s, p, n);
+        if (k <= 0) return false;
+        p += k; n -= k;
+    }
+    return true;
+}
+
+static bool ws_send_text(socket_t s, const char *p, size_t n)
 {
     unsigned char h[10]; int hl;
     h[0] = 0x81;
@@ -330,24 +601,34 @@ static const char *mime(const char *path)
 {
     const char *e = strrchr(path, '.');
     if (!e) return "application/octet-stream";
-    if (!_stricmp(e, ".html")) return "text/html; charset=utf-8";
-    if (!_stricmp(e, ".js")) return "text/javascript; charset=utf-8";
-    if (!_stricmp(e, ".css")) return "text/css; charset=utf-8";
-    if (!_stricmp(e, ".json") || !_stricmp(e, ".webmanifest")) return "application/json";
-    if (!_stricmp(e, ".png")) return "image/png";
-    if (!_stricmp(e, ".svg")) return "image/svg+xml";
-    if (!_stricmp(e, ".jpg")) return "image/jpeg";
+    if (!ci_cmp(e, ".html")) return "text/html; charset=utf-8";
+    if (!ci_cmp(e, ".js")) return "text/javascript; charset=utf-8";
+    if (!ci_cmp(e, ".css")) return "text/css; charset=utf-8";
+    if (!ci_cmp(e, ".json") || !ci_cmp(e, ".webmanifest")) return "application/json";
+    if (!ci_cmp(e, ".png")) return "image/png";
+    if (!ci_cmp(e, ".svg")) return "image/svg+xml";
+    if (!ci_cmp(e, ".jpg")) return "image/jpeg";
     return "application/octet-stream";
 }
 
-static void serve_file(SOCKET s, const char *url)
+static void serve_file(socket_t s, const char *url)
 {
     char rel[260]; int j = 0;
+#ifdef _WIN32
+    // Windows: store the URL as a relative Windows path ("/app.js" -> "\app.js").
     for (const char *p = url; *p && *p != '?' && j < 250; ++p) rel[j++] = (*p == '/') ? '\\' : *p;
     rel[j] = 0;
     if (strstr(rel, "..")) { send_all(s, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", 45); return; }
     if (!strcmp(rel, "\\")) strcpy(rel, "\\index.html");
     char full[MAX_PATH * 2]; snprintf(full, sizeof full, "%s\\web%s", g_root, rel);
+#else
+    // macOS: URL is already a POSIX path ("/app.js"); root contains the user data dir.
+    for (const char *p = url; *p && *p != '?' && j < 250; ++p) rel[j++] = *p;
+    rel[j] = 0;
+    if (strstr(rel, "..")) { send_all(s, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", 45); return; }
+    if (!strcmp(rel, "/")) strcpy(rel, "/index.html");
+    char full[ROOT_CAP * 2]; snprintf(full, sizeof full, "%s/web%s", g_root, rel);
+#endif
     FILE *f = fopen(full, "rb");
     if (!f) { const char *nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found"; send_all(s, nf, (int)strlen(nf)); return; }
     fseek(f, 0, SEEK_END); long size = ftell(f); fseek(f, 0, SEEK_SET);
@@ -359,17 +640,22 @@ static void serve_file(SOCKET s, const char *url)
 }
 
 // Reads one client WebSocket frame if available (non-blocking poll). Returns false on close/error.
-static bool ws_poll_incoming(SOCKET s)
+static bool ws_poll_incoming(socket_t s)
 {
     fd_set r; FD_ZERO(&r); FD_SET(s, &r); timeval tv = {0, 0};
+#ifdef _WIN32
     if (select(0, &r, NULL, NULL, &tv) <= 0) return true;
-    unsigned char h[2]; if (recv(s, (char *)h, 2, MSG_WAITALL) != 2) return false;
+#else
+    // BSD/macOS select needs the highest fd + 1; a negative/zero result just means "retry".
+    if (select((int)s + 1, &r, NULL, NULL, &tv) <= 0) return true;
+#endif
+    unsigned char h[2]; if (!recv_all(s, (char *)h, 2)) return false;
     int op = h[0] & 0x0F; unsigned long long len = h[1] & 0x7F;
-    if (len == 126) { unsigned char e[2]; if (recv(s, (char *)e, 2, MSG_WAITALL) != 2) return false; len = (e[0] << 8) | e[1]; }
+    if (len == 126) { unsigned char e[2]; if (!recv_all(s, (char *)e, 2)) return false; len = (e[0] << 8) | e[1]; }
     else if (len == 127) return false;   // not expected from our client
-    unsigned char mask[4] = {0}; if ((h[1] & 0x80) && recv(s, (char *)mask, 4, MSG_WAITALL) != 4) return false;
+    unsigned char mask[4] = {0}; if ((h[1] & 0x80) && !recv_all(s, (char *)mask, 4)) return false;
     if (len > 4096) return false;
-    char msg[4097]; if (len && recv(s, msg, (int)len, MSG_WAITALL) != (int)len) return false;
+    char msg[4097]; if (len && !recv_all(s, msg, (int)len)) return false;
     for (unsigned long long i = 0; i < len; ++i) msg[i] ^= mask[i & 3];
     msg[len] = 0;
     if (op == 8) return false;
@@ -386,11 +672,11 @@ static bool ws_poll_incoming(SOCKET s)
     return true;
 }
 
-static DWORD WINAPI client_thread(LPVOID arg)
+static void client_thread(void *arg)
 {
-    SOCKET s = (SOCKET)(UINT_PTR)arg;
+    socket_t s = (socket_t)(intptr_t)arg;
     char req[4096]; int n = 0;
-    while (n < (int)sizeof req - 1) { int k = recv(s, req + n, sizeof req - 1 - n, 0); if (k <= 0) break; n += k; req[n] = 0; if (strstr(req, "\r\n\r\n")) break; }
+    while (n < (int)sizeof req - 1) { int k = recv_some(s, req + n, (int)sizeof req - 1 - n); if (k <= 0) break; n += k; req[n] = 0; if (strstr(req, "\r\n\r\n")) break; }
     req[n] = 0;
     char url[300] = "/"; sscanf(req, "GET %299s", url);
     const char *key = strstr(req, "Sec-WebSocket-Key:");
@@ -404,11 +690,11 @@ static DWORD WINAPI client_thread(LPVOID arg)
         if (send_all(s, resp, rl)) {
             log_line("ws client connected");
             Buf b;
-            while (g_running) {
+            while (atomic_load32(&g_running)) {
                 if (!ws_poll_incoming(s)) break;
                 b.clear(); state_json(b);
                 if (!ws_send_text(s, b.p, b.n)) break;
-                Sleep(16);   // ~60 updates/s: smooth car movement on the dashboards, quick button response
+                sleep_ms(16);   // ~60 updates/s: smooth car movement on the dashboards, quick button response
             }
             log_line("ws client disconnected");
         }
@@ -419,69 +705,123 @@ static DWORD WINAPI client_thread(LPVOID arg)
     } else {
         serve_file(s, url);
     }
-    closesocket(s);
-    return 0;
+#ifndef _WIN32
+    client_unregister(s);   // stop shutdown() from racing with the fd we are about to close
+#endif
+    close_socket(s);
 }
 
-static DWORD WINAPI server_thread(LPVOID)
+static void server_thread(void *)
 {
-    while (g_running) {
-        SOCKET c = accept(g_listen, NULL, NULL);
-        if (c == INVALID_SOCKET) break;
-        HANDLE t = CreateThread(NULL, 0, client_thread, (LPVOID)(UINT_PTR)c, 0, NULL);
-        if (t) CloseHandle(t); else closesocket(c);
+    while (atomic_load32(&g_running)) {
+        socket_t c = accept(g_listen, NULL, NULL);
+        if (c == INVALID_SOCK) {
+#ifdef _WIN32
+            break;
+#else
+            int e = net_error();
+            if (!atomic_load32(&g_running)) break;
+            // The listen socket has a 200 ms receive timeout so this loop can notice
+            // g_running going to zero even if close() does not wake a blocked accept().
+            if (e == EINTR || e == EAGAIN || e == EWOULDBLOCK || e == ECONNABORTED) continue;
+            sleep_ms(10);
+            continue;
+#endif
+        }
+        socket_nosigpipe(c);
+#ifndef _WIN32
+        socket_set_timeouts(c);
+        client_register(c);
+#endif
+        if (!spawn_thread(client_thread, (void *)(intptr_t)c)) {
+#ifndef _WIN32
+            client_unregister(c);
+#endif
+            close_socket(c);
+        }
     }
-    return 0;
 }
 
-static DWORD WINAPI snapshot_thread(LPVOID)
+static void snapshot_thread(void *)
 {
     Buf b;
-    while (g_running) {
-        Sleep(1000);
+    while (atomic_load32(&g_running)) {
+        for (unsigned waited = 0; waited < 1000 && atomic_load32(&g_running); waited += 100) sleep_ms(100);
+        if (!atomic_load32(&g_running)) break;
         b.clear(); state_json(b);
         // Snapshot without configs/events (those are logged when they change).
         char *cut = b.p ? strstr(b.p, ",\"cfg\"") : NULL; if (cut) *cut = 0;
         log_line("snap %s}", b.p ? b.p : "");
     }
-    return 0;
 }
 
 static void start_server()
 {
-    if (InterlockedCompareExchange(&g_running, 1, 0)) return;
-    WSADATA w; WSAStartup(MAKEWORD(2, 2), &w);
+    if (!atomic_cas32(&g_running, 0, 1)) return;   // already running (repeated init)
+    net_init();
     g_listen = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (g_listen == INVALID_SOCK) { log_line("server: cannot create socket (error %d)", net_error()); atomic_exchange32(&g_running, 0); return; }
+#ifdef _WIN32
     BOOL yes = TRUE; setsockopt(g_listen, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, sizeof yes);
-    sockaddr_in a = {}; a.sin_family = AF_INET; a.sin_port = htons(PORT); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);   // this PC only: phones go through the Co-Driver server
+#else
+    int yes = 1; setsockopt(g_listen, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+    // Bounded accept(): lets server_thread react to shutdown even on BSD close semantics.
+    struct timeval tv; tv.tv_sec = 0; tv.tv_usec = 200000;
+    setsockopt(g_listen, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+#endif
+    sockaddr_in a; memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_port = htons(PORT); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);   // this PC only: phones go through the Co-Driver server
     if (bind(g_listen, (sockaddr *)&a, sizeof a) != 0 || listen(g_listen, 16) != 0) {
-        log_line("server: cannot listen on port %d (error %d)", PORT, WSAGetLastError());
-        closesocket(g_listen); g_listen = INVALID_SOCKET; g_running = 0; return;
+        log_line("server: cannot listen on port %d (error %d)", PORT, net_error());
+        close_socket(g_listen); g_listen = INVALID_SOCK; atomic_exchange32(&g_running, 0); return;
     }
     log_line("server listening on port %d", PORT);
-    CloseHandle(CreateThread(NULL, 0, server_thread, NULL, 0, NULL));
-    CloseHandle(CreateThread(NULL, 0, snapshot_thread, NULL, 0, NULL));
+    if (!spawn_thread(server_thread, NULL)) log_line("server: cannot start accept thread");
+    if (!spawn_thread(snapshot_thread, NULL)) log_line("server: cannot start snapshot thread");
 }
 
 static void stop_server()
 {
-    if (!InterlockedExchange(&g_running, 0)) return;
-    if (g_listen != INVALID_SOCKET) { closesocket(g_listen); g_listen = INVALID_SOCKET; }
-    WSACleanup();
+    if (!atomic_exchange32(&g_running, 0)) return;
+#ifndef _WIN32
+    clients_shutdown_all();   // wake every blocked client thread (recv/send)
+#endif
+    if (g_listen != INVALID_SOCK) { close_socket(g_listen); g_listen = INVALID_SOCK; }
+#ifdef _WIN32
+    net_cleanup();
+#else
+    wait_threads(1500);       // no leaked worker threads across SDK init/shutdown cycles
+#endif
 }
 
 // ---------------------------------------------------------------- plugin entry points
 
-static volatile LONG g_inited = 0;
+static co_atomic32_t g_inited = 0;
 static void common_init()
 {
-    if (InterlockedExchange(&g_inited, 1)) return;
-    InitializeCriticalSection(&g_lock);
+    if (atomic_exchange32(&g_inited, 1)) return;
+    lock_init(&g_lock);
+#ifdef _WIN32
     char local[MAX_PATH]; SHGetFolderPathA(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, local);
     snprintf(g_root, sizeof g_root, "%s\\ATS Co-Driver", local);
     char logs[MAX_PATH]; snprintf(logs, sizeof logs, "%s\\logs", g_root); CreateDirectoryA(g_root, NULL); CreateDirectoryA(logs, NULL);
     char lp[MAX_PATH]; snprintf(lp, sizeof lp, "%s\\plugin.log", logs);
     g_log = fopen(lp, "w");
+#else
+    // macOS user data root: $CODRIVER_HOME if set (same override the server/launcher use),
+    // else ~/Library/Application Support/ATS Co-Driver. Log lives in <root>/logs/plugin.log.
+    const char *env_home = getenv("CODRIVER_HOME");
+    if (env_home && *env_home) {
+        snprintf(g_root, sizeof g_root, "%s", env_home);
+    } else {
+        const char *home = getenv("HOME");
+        if (!home || !*home) home = ".";
+        snprintf(g_root, sizeof g_root, "%s/Library/Application Support/ATS Co-Driver", home);
+    }
+    char logs[ROOT_CAP]; snprintf(logs, sizeof logs, "%s/logs", g_root);
+    mkdir_p(g_root); mkdir_p(logs);
+    char lp[ROOT_CAP * 2]; snprintf(lp, sizeof lp, "%s/plugin.log", logs);
+    g_log = fopen(lp, "w");
+#endif
     log_line("ATS Co-Driver plugin loaded");
 }
 
@@ -532,8 +872,18 @@ EXPORT SCSAPI_RESULT scs_input_init(const scs_u32_t version, const scs_input_ini
 
 EXPORT SCSAPI_VOID scs_input_shutdown(void) { log_line("input shutdown"); }
 
+#ifdef _WIN32
 BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID)
 {
     if (reason == DLL_PROCESS_DETACH && g_log) { log_line("unloaded"); fclose(g_log); g_log = NULL; }
     return TRUE;
 }
+#else
+// DllMain(DLL_PROCESS_DETACH) equivalent. Safe if the plugin was never initialized:
+// stop_server() is a no-op when g_running is zero and g_log may be NULL.
+__attribute__((destructor)) static void plugin_unload(void)
+{
+    stop_server();
+    if (g_log) { log_line("unloaded"); fclose(g_log); g_log = NULL; }
+}
+#endif

@@ -138,19 +138,30 @@ export function generateGraph(
       roads.delete(key);
     }
   }
+  // Keep only prefabs whose definition is available. The base map can contain
+  // sectors for map DLCs that are not installed, and the parser drops the ones
+  // whose defs are missing, but be defensive here as well.
+  let unknownPrefabs = 0;
+  for (const [key, prefab] of prefabs) {
+    if (!prefabDescriptions.has(prefab.token)) {
+      prefabs.delete(key);
+      unknownPrefabs++;
+    }
+  }
+  if (unknownPrefabs) {
+    logger.warn('dropped', unknownPrefabs, 'prefabs without a definition');
+  }
 
   const companies = new Map(
-    [..._companies.entries()].filter(([, company]) =>
-      // filter out companies in unknown cities (e.g., cities in upcoming DLC)
-      tsMapData.cities.has(company.cityToken),
+    [..._companies.entries()].filter(
+      ([, company]) =>
+        // filter out companies in unknown cities (e.g., cities in upcoming DLC)
+        tsMapData.cities.has(company.cityToken) &&
+        prefabs.has(company.prefabUid),
     ),
   );
   const companiesByPrefabItemId = new Map(
-    companies.values().map(company => {
-      const companyPrefabUid = company.prefabUid;
-      assert(prefabs.has(companyPrefabUid));
-      return [companyPrefabUid, company];
-    }),
+    companies.values().map(company => [company.prefabUid, company]),
   );
 
   const prefabsWithFacilities = new Set<Prefab>(

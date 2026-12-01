@@ -1,0 +1,130 @@
+--- a/src/phoneme_ids.hpp	2026-12-02 01:26:35
++++ b/src/phoneme_ids.hpp	2026-12-02 01:26:35
+@@ -30,6 +30,11 @@
+   // Map from phonemes to phoneme id(s).
+   // Not set means to use DEFAULT_PHONEME_ID_MAP.
+   std::shared_ptr<PhonemeIdMap> phonemeIdMap;
++
++  // Map from multi-codepoint phonemes (e.g. the diphthongs "aɪ", "aʊ", "eɪ"
++  // used by recent voices) to phoneme id(s). Matched longest-first, before the
++  // single-codepoint phonemeIdMap, when converting phonemes to ids.
++  std::map<std::u32string, std::vector<PhonemeId>> phonemeIdMapMulti;
+ };
+ 
+ static const size_t MAX_PHONEMES = 256;
+--- a/src/phoneme_ids.cpp	2026-12-02 01:26:35
++++ b/src/phoneme_ids.cpp	2026-12-02 01:26:35
+@@ -1,3 +1,4 @@
++#include <algorithm>
+ #include <map>
+ #include <string>
+ #include <vector>
+@@ -16,52 +17,81 @@
+     phonemeIdMap = config.phonemeIdMap;
+   }
+ 
++  const std::vector<PhonemeId> *padIds = nullptr;
++  if (config.interspersePad) {
++    auto padIter = phonemeIdMap->find(config.pad);
++    if (padIter != phonemeIdMap->end()) {
++      padIds = &(padIter->second);
++    }
++  }
++
++  auto appendIds = [&phonemeIds](const std::vector<PhonemeId> &ids) {
++    phonemeIds.insert(phonemeIds.end(), ids.begin(), ids.end());
++  };
++
++  auto appendWithPad = [&](const std::vector<PhonemeId> &ids) {
++    appendIds(ids);
++    if (padIds != nullptr) {
++      appendIds(*padIds);
++    }
++  };
++
+   // Beginning of sentence symbol (^)
+   if (config.addBos) {
+     auto const bosIds = &(phonemeIdMap->at(config.bos));
+-    phonemeIds.insert(phonemeIds.end(), bosIds->begin(), bosIds->end());
++    appendIds(*bosIds);
+ 
+-    if (config.interspersePad) {
++    if (padIds != nullptr) {
+       // Pad after bos (_)
+-      auto const padIds = &(phonemeIdMap->at(config.pad));
+-      phonemeIds.insert(phonemeIds.end(), padIds->begin(), padIds->end());
++      appendIds(*padIds);
+     }
+   }
+ 
+-  if (config.interspersePad) {
+-    // Add ids for each phoneme *with* padding
+-    auto const padIds = &(phonemeIdMap->at(config.pad));
++  // Longest multi-codepoint phoneme that may have to be matched
++  std::size_t maxMultiLength = 0;
++  for (auto const &entry : config.phonemeIdMapMulti) {
++    maxMultiLength = std::max(maxMultiLength, entry.first.size());
++  }
+ 
+-    for (auto const phoneme : phonemes) {
+-      if (phonemeIdMap->count(phoneme) < 1) {
+-        // Phoneme is missing from id map
+-        if (missingPhonemes.count(phoneme) < 1) {
+-          missingPhonemes[phoneme] = 1;
+-        } else {
+-          missingPhonemes[phoneme] += 1;
++  for (std::size_t phonemeIdx = 0; phonemeIdx < phonemes.size();) {
++    // Prefer the longest multi-codepoint phoneme (e.g. "aɪ") at this position
++    bool matchedMulti = false;
++    if (maxMultiLength > 1) {
++      std::size_t remaining = phonemes.size() - phonemeIdx;
++      std::size_t tryLength = std::min(maxMultiLength, remaining);
++      for (std::size_t length = tryLength; length > 1; length--) {
++        std::u32string candidate(phonemes.begin() + phonemeIdx,
++                                 phonemes.begin() + phonemeIdx + length);
++        auto multiIter = config.phonemeIdMapMulti.find(candidate);
++        if (multiIter != config.phonemeIdMapMulti.end()) {
++          appendWithPad(multiIter->second);
++          phonemeIdx += length;
++          matchedMulti = true;
++          break;
+         }
+-
+-        continue;
+       }
++    }
+ 
+-      auto const mappedIds = &(phonemeIdMap->at(phoneme));
+-      phonemeIds.insert(phonemeIds.end(), mappedIds->begin(), mappedIds->end());
++    if (matchedMulti) {
++      continue;
++    }
+ 
+-      // pad (_)
+-      phonemeIds.insert(phonemeIds.end(), padIds->begin(), padIds->end());
++    Phoneme phoneme = phonemes[phonemeIdx];
++    auto mappedIter = phonemeIdMap->find(phoneme);
++    if (mappedIter == phonemeIdMap->end()) {
++      // Phoneme is missing from id map
++      missingPhonemes[phoneme] += 1;
++    } else {
++      appendWithPad(mappedIter->second);
+     }
+-  } else {
+-    // Add ids for each phoneme *without* padding
+-    for (auto const phoneme : phonemes) {
+-      auto const mappedIds = &(phonemeIdMap->at(phoneme));
+-      phonemeIds.insert(phonemeIds.end(), mappedIds->begin(), mappedIds->end());
+-    }
++
++    phonemeIdx++;
+   }
+ 
+   // End of sentence symbol ($)
+   if (config.addEos) {
+     auto const eosIds = &(phonemeIdMap->at(config.eos));
+-    phonemeIds.insert(phonemeIds.end(), eosIds->begin(), eosIds->end());
++    appendIds(*eosIds);
+   }
+ }
+ 

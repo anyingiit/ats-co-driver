@@ -1,6 +1,8 @@
 # build output (the installer is attached to GitHub Releases instead)
 dist/
 build/out/
+# macOS build: locally built Piper runtime and its sources (build/macos/build-piper.sh recreates it)
+build/tools/
 # test data: a map built from the game's files is SCS's data, never published
 test-home/
 # local restore points and logs
