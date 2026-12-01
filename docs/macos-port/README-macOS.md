@@ -59,14 +59,18 @@ That produces:
 
 | Path | What it is |
 | --- | --- |
-| `dist/ATS Co-Driver.app` | the self-contained app (bundled Node.js, app bundle, Piper, plugin, icon, ad-hoc signature) |
+| `dist/ATS-Co-Driver-<version>-macOS.zip` | the distributable zip (app + uninstaller + readme) |
+| `dist/ATS Co-Driver.app` | the self-contained app while building (bundled Node.js, app bundle, Piper, plugin, icon, ad-hoc signature). It is removed after zipping so it cannot show up as a second "ATS Co-Driver" in Launchpad/Spotlight; pass `--keep-app` to keep it for a test. |
 | `dist/Uninstall ATS Co-Driver.command` | the uninstaller |
 | `dist/README-macOS.txt` | the readme shipped in the zip |
-| `dist/ATS-Co-Driver-<version>-macOS.zip` | the distributable zip (app + uninstaller + readme) |
 
 Build options: `--deps <dir>` (maps checkout), `--node <dir>` (Node.js distribution),
 `--piper <dir>`, `--out <dir>`, `--no-piper`, `--no-piper-build`,
-`--allow-missing-plugin`, `--no-zip`.
+`--allow-missing-plugin`, `--no-zip`, `--keep-app`.
+
+The macOS app icon is generated from `build/icon/icon-1024.png` (a full-bleed raster of
+`site/assets/icon.svg`). Do not use `build/icon/raw.png` for macOS: it is a 600 px canvas with the
+real 256 px Windows icon in its top-left corner.
 
 ### Piper voice engine
 

@@ -53,7 +53,7 @@ Needs Node.js 24, a `npm install`ed checkout of truckermudgeon/maps (for the dep
 ```
 node build/build.mjs --deps <maps checkout>     # → dist/ATS Co-Driver (Windows)
 ISCC build/installer.iss                         # → dist/ATS-Co-Driver-Setup-x.y.z.exe
-node build/build-macos.mjs                       # → dist/ATS Co-Driver.app (macOS)
+node build/build-macos.mjs                       # → dist/ATS-Co-Driver-<version>-macOS.zip (macOS app bundle)
 node build/site-scenes.mjs build                 # website scene data (needs a running Co-Driver)
 node build/stats.mjs <user>/ats-co-driver        # download counts
 ```

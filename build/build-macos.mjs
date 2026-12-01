@@ -26,6 +26,8 @@
 //   --no-piper-build   don't build Piper from source when build/tools/piper-mac is missing
 //   --allow-missing-plugin   put a placeholder in the bundle when build/out/ats_codriver.dylib is missing
 //   --no-zip           skip the .zip
+//   --keep-app         keep the unpacked dist/ATS Co-Driver.app (default: removed after zipping, so it
+//                      never appears as a second copy in Launchpad/Spotlight next to the installed app)
 //
 // Needs: a maps checkout with "npm install" done (for esbuild and the bundled packages), the built
 // native addons (packages/clis/parser/build/Release/*.node), the plugin dylib in build/out, a Node.js
@@ -233,8 +235,11 @@ function copyAssets() {
 }
 
 function writeIcon() {
-  const png = path.join(REL, 'build', 'icon', 'raw.png');
-  if (!fs.existsSync(png)) { warn('build/icon/raw.png is missing: the app has no icon'); return; }
+  // icon-1024.png is a clean full-bleed square raster of site/assets/icon.svg. raw.png is the
+  // Windows-side montage (the real 256 px icon sits in the top-left corner of a 600 px canvas),
+  // so it must not be used directly as a macOS icon source.
+  const png = path.join(REL, 'build', 'icon', 'icon-1024.png');
+  if (!fs.existsSync(png)) { warn('build/icon/icon-1024.png is missing: the app has no icon'); return; }
   const iconsetRoot = path.join(OUT, '.iconset');
   const iconset = path.join(iconsetRoot, 'icon.iconset');
   fs.rmSync(iconsetRoot, { recursive: true, force: true });
@@ -329,15 +334,19 @@ function makeZip() {
 
 function report() {
   step('Done');
-  const parts = [
-    ['node', path.join(RESOURCES, 'node')],
-    ['app', APPDIR],
-    ['piper', path.join(APPDIR, 'piper')],
-    ['web', path.join(APPDIR, 'web')],
-  ].filter(part => fs.existsSync(part[1])).map(part => part[0] + ' ' + mb(du(part[1])));
-  console.log('   ' + path.relative(REL, APP) + '  ' + mb(du(APP)) + ' (' + parts.join(', ') + ')');
-  console.log('   plugin: ' + fileType(path.join(APPDIR, 'plugin', 'ats_codriver.dylib')));
-  console.log('   node:   ' + fileType(path.join(RESOURCES, 'node', 'node')));
+  const zip = path.join(OUT, 'ATS-Co-Driver-' + VERSION + '-macOS.zip');
+  if (fs.existsSync(APP)) {
+    const parts = [
+      ['node', path.join(RESOURCES, 'node')],
+      ['app', APPDIR],
+      ['piper', path.join(APPDIR, 'piper')],
+      ['web', path.join(APPDIR, 'web')],
+    ].filter(part => fs.existsSync(part[1])).map(part => part[0] + ' ' + mb(du(part[1])));
+    console.log('   ' + path.relative(REL, APP) + '  ' + mb(du(APP)) + ' (' + parts.join(', ') + ')');
+    console.log('   plugin: ' + fileType(path.join(APPDIR, 'plugin', 'ats_codriver.dylib')));
+    console.log('   node:   ' + fileType(path.join(RESOURCES, 'node', 'node')));
+  }
+  if (fs.existsSync(zip)) console.log('   zip:    ' + path.relative(REL, zip) + '  ' + mb(fs.statSync(zip).size));
   if (warnings.length) {
     console.log('');
     console.log('   Warnings:');
@@ -397,6 +406,17 @@ async function main() {
 
   step('Zipping');
   makeZip();
+
+  // The unpacked .app is a build product, not an installed application. Remove it by default so a
+  // development build never shows up as a second "ATS Co-Driver" next to the copy the user actually
+  // installed (the .zip is the deliverable). Use --keep-app when a test needs the bundle in place.
+  if (flag('keep-app')) {
+    note('kept the unpacked app (--keep-app): ' + path.relative(REL, APP));
+  } else {
+    fs.rmSync(APP, { recursive: true, force: true });
+    note('removed the unpacked app; the .zip is the deliverable (use --keep-app to keep it)');
+  }
+  fs.writeFileSync(path.join(OUT, '.metadata_never_index'), '');
 
   report();
 }

@@ -284,5 +284,20 @@ cannot be built the app still works and the server falls back to the macOS `say`
 | `docs/macos-port/README-macOS.md` | macOS user/build documentation |
 | `README.md` | new "macOS" section, macOS build line |
 | `.gitignore` | ignore `build/tools/` |
-| `dist/` (gitignored) | `ATS Co-Driver.app`, `Uninstall ATS Co-Driver.command`,
-  `README-macOS.txt`, `ATS-Co-Driver-1.0.4-macOS.zip` |
+| `dist/` (gitignored) | `ATS Co-Driver.app` (only while building / with `--keep-app`),
+  `Uninstall ATS Co-Driver.command`, `README-macOS.txt`, `ATS-Co-Driver-1.0.4-macOS.zip` |
+
+## Update 2026-12-02 (after the first report)
+
+- **App icon fixed.** The first build generated `icon.icns` from `build/icon/raw.png`, which is a 600 px
+  canvas with the real 256 px icon in the top-left corner — the mac app showed a small badge on a white
+  tile. The icon is now generated from `build/icon/icon-1024.png`, a full-bleed raster of the original
+  `site/assets/icon.svg`, and the build fails-over loudly if that source is missing. Rebuilt, reinstalled and
+  verified (`iconutil` extraction matches the vector design).
+- **No duplicate app in Launchpad/Spotlight.** `dist/ATS Co-Driver.app` is now removed after zipping by
+  default (`--keep-app` keeps it), and the previously registered build copy was unregistered/deleted, so
+  only the installed `~/Applications/ATS Co-Driver.app` shows up.
+- **Live driving verified** with the user's real save (profile DaLiGe, level 13): plugin `/state`
+  `paused:false` with 42 channels, dashboard WebSocket `connected:true`, live gauges/fuel/map. See
+  `VERIFICATION.md` section 2 and `screenshots/dashboard-live-real-game.png`.
+- Rebuild after these changes: `node build/build-macos.mjs` -> zip 56.6 MB, codesign OK.

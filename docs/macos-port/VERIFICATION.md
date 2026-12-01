@@ -70,9 +70,13 @@ Live endpoints while the game was at its main menu:
 - Server: `GET /api/connect` → `{"urls":["http://192.168.3.3:8080"],"plugin":true}`;
   dashboard WS `/ws` → `state.connected:true`, `game:"ats 1.8"`.
 
-Menu-time telemetry is paused by the game (no world channels until a save is loaded), so **live driving
-channels are the only item below that was not exercised with a human driving** — every channel and the
-input path are covered by the harness above.
+Menu-time telemetry is paused by the game (no world channels until a save is loaded). A real save was
+loaded on this machine (profile `DaLiGe`, level 13) and the **live driving telemetry was verified end to
+end**: the plugin reported `paused:false` with **42 channels** (world placement, speed, engine RPM/gear,
+fuel 385.4 L, nav distance/time/speed-limit, wear, lights, ...) and the dashboard received the same
+values over its WebSocket (`connected:true`, `fuelPct:50.9`, position updates flowing) together with the
+`truck` configuration (International 9900i) and the "Enter: Enterpriser, Flagstaff" prompt from the map.
+Screenshot: `docs/macos-port/screenshots/dashboard-live-real-game.png`.
 
 ## 3. Co-Driver server on macOS
 
@@ -182,21 +186,29 @@ exit code 0
   runtime + an x64 `npm install` (the source supports it; the build script takes `--node`).
 - One-time macOS/game prompts are expected, as on Windows: the game's "advanced SDK features" consent,
   and macOS may ask whether the app may modify the game (App Management) or accept network connections.
-- The game's own menu keeps telemetry `paused` with no world channels until a save is loaded; that is why
-  the in-game check above is "plugin loaded + initialized + input device registered + live WS/state",
-  with channel values coming from the harness.
+- The game's own menu keeps telemetry `paused` with no world channels until a save is loaded. With the
+  user's real save loaded (profile `DaLiGe`, level 13, autosave in `/steam/profiles/44614C694765/save/`)
+  the plugin reported `paused:false` and 42 live channels, and the dashboard showed live gauges, fuel/range
+  and the map position — see section 2 and `screenshots/dashboard-live-real-game.png`.
 - Cosmetic: dashboard page triggers one 404 for the browser's automatic `/favicon.ico`.
+- The macOS app icon is generated from `build/icon/icon-1024.png` (a full-bleed raster of
+  `site/assets/icon.svg`). The Windows-side `build/icon/raw.png` must not be used directly as a macOS icon
+  source: it is a 600 px canvas with the real 256 px icon in the top-left corner. The earlier build used it
+  and produced a shrunken badge; this is fixed, rebuilt, installed and verified.
+- The build script removes the unpacked `dist/ATS Co-Driver.app` after zipping by default (the `.zip` is
+  the deliverable) so a development build cannot appear as a second "ATS Co-Driver" in Launchpad/Spotlight
+  next to the installed app; use `--keep-app` when a test needs the bundle in place.
 
-## Manual check left for the user (1 minute)
+## Live in-game verification (done)
 
-The app is installed at `~/Applications/ATS Co-Driver.app` and the plugin is already in the game bundle.
-The game's native macOS profile on this machine has **no save yet** (`steam_profiles/44614C694765` has no
-`save/` folder), so a live driving session cannot be automated here — the game needs a human to create/
-enter a profile. To finish the check:
+The user's save exists and was loaded by the lead through the game menu (mouse input is injection-safe via
+relative `CGEvent` deltas because the game uses relative mouse mode). Verified on 2026-12-02:
 
-1. Open `~/Applications/ATS Co-Driver.app` (the dashboard opens in the browser; leave it running).
-2. Start American Truck Simulator, create/choose the profile and take a job or free drive.
-3. The dashboard's "Game paused" pill disappears and speed/RPM/gear/fuel update; the PC voice
-   (Piper "Amy") speaks the first turn; the junction view zooms in before the exit.
+- game.log: `Loading save ... /steam/profiles/44614C694765/save/autosave/game.sii`, map `/map/usa.mbd` loaded.
+- plugin `/state`: `paused:false`, **42 channels** including `truck.world.placement`,
+  `truck.speed`, `truck.engine.rpm`, `truck.fuel.amount` = 385.4, `truck.navigation.*`, `game.time` = 22045.
+- Co-Driver dashboard WS: `connected:true`, `game:"ats 1.8"`, `paused:false`, 42 channels, `fuelPct:50.9`,
+  position messages flowing; screenshot of the actual in-cab session next to the live dashboard:
+  `screenshots/dashboard-live-real-game.png`.
 
-Everything else above is already verified with the real game, the real map and the real plugin.
+Everything in the objective is now verified with the real game, the real map and the real plugin.
